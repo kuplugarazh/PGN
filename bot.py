@@ -87,8 +87,11 @@ def read_ai_memory_index(limit_chars: int = 6000) -> str:
 
 
 def reset_chat_context() -> None:
-    global messages, user_turns_count
-    messages = [{"role": "system", "content": pgn.SYSTEM_PROMPT}]
+    global user_turns_count
+    # In-place очистка: агенты в других потоках держат ссылку на тот же список,
+    # переприсваивание глобала оставило бы их со старым контекстом.
+    messages.clear()
+    messages.append({"role": "system", "content": pgn.SYSTEM_PROMPT})
     user_turns_count = 0
 
 
@@ -163,6 +166,7 @@ def build_macro_keyboard() -> InlineKeyboardMarkup:
 
 async def _run_cmd_quick(*args: str, timeout: float = 5.0) -> tuple[int, str]:
     """Быстрый неблокирующий запуск системной утилиты для макросов."""
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -173,6 +177,17 @@ async def _run_cmd_quick(*args: str, timeout: float = 5.0) -> tuple[int, str]:
         out = (stdout or b"").decode("utf-8", errors="replace").strip()
         err = (stderr or b"").decode("utf-8", errors="replace").strip()
         return proc.returncode or 0, out or err
+    except asyncio.TimeoutError:
+        if proc is not None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+        return 124, f"Таймаут {timeout}s: процесс убит — {' '.join(args)}"
     except Exception as e:
         return 1, str(e)
 
@@ -348,11 +363,21 @@ async def idle_watchdog() -> None:
     """Гасит Server через 10 минут бездействия, освобождая RTX 4060."""
     while True:
         await asyncio.sleep(30)
-        if agent_lock.locked():
+        # Пытаемся захватить лок без блокировки: если агент активен — выходим.
+        # Перепроверка idle происходит уже под захваченным локом, без гонки.
+        try:
+            acquired = await asyncio.wait_for(agent_lock.acquire(), timeout=0.05)
+        except asyncio.TimeoutError:
             continue
-        if time.time() - last_activity > IDLE_TIMEOUT_SEC:
-            await stop_llama_server()
-            break
+        try:
+            if time.time() - last_activity > IDLE_TIMEOUT_SEC:
+                await stop_llama_server()
+                break
+        finally:
+            try:
+                agent_lock.release()
+            except RuntimeError:
+                pass
 
 
 async def send_long_text(chat_id: int, text: str, header_html: str = "") -> None:
@@ -386,16 +411,19 @@ async def send_morning_digest(manual: bool = False) -> None:
         status_msg = await bot.send_message(ALLOWED_USER_ID, "☀️ Готовлю сводку твоих заметок...")
 
         server_ok = await ensure_llama_server_running(status_msg)
+        digest_ok = False
         if server_ok:
             try:
                 digest_text = await asyncio.to_thread(pgn.generate_notes_digest, notes)
+                digest_ok = True
             except Exception as e:
                 digest_text = f"(Ошибка генерации сводки: {e})\n\n" + note_list(include_digested=False)
         else:
             digest_text = "⚠️ Server не успел запуститься, присылаю заметки как есть:\n\n" + note_list(include_digested=False)
 
         last_activity = time.time()
-        mark_notes_digested([n["id"] for n in notes])
+        if digest_ok:
+            mark_notes_digested([n["id"] for n in notes])
 
         try:
             await status_msg.delete()
@@ -415,7 +443,12 @@ async def morning_digest_scheduler() -> None:
         today_str = now.strftime("%Y-%m-%d")
         if last_digest_date == today_str:
             continue
-        if now.strftime("%H:%M") == DIGEST_TIME:
+        try:
+            hh, mm = (int(x) for x in DIGEST_TIME.split(":")[:2])
+        except ValueError:
+            hh, mm = 8, 0
+        # >= вместо == по строке: sleep(30) может перескочить точную минуту
+        if now.hour > hh or (now.hour == hh and now.minute >= mm):
             last_digest_date = today_str
             try:
                 await send_morning_digest(manual=False)
@@ -535,29 +568,36 @@ async def on_confirm_callback(call: CallbackQuery) -> None:
     action_type, req_id = parts[1], parts[2]
     allowed = (action_type == "yes")
 
+    # Сначала гасим спиннер кнопки — иначе Telegram может показать
+    # «this message was deleted» при медленном edit_text.
+    await call.answer()
+
     fut = pending_confirm_futures.get(req_id)
     if fut and not fut.done():
         fut.set_result(allowed)
         status = "✅ Разрешено" if allowed else "❌ Отклонено"
+    else:
+        status = "Запрос устарел или уже обработан."
+
+    try:
         await call.message.edit_text(
             f"{call.message.html_text}\n\n<b>Итог:</b> {status}",
             parse_mode="HTML",
         )
-    else:
-        await call.message.edit_text(
-            f"{call.message.html_text}\n\n<b>Итог:</b> Запрос устарел или уже обработан.",
-            parse_mode="HTML",
-        )
-    await call.answer()
+    except Exception as e:
+        print(f"PGN > Не удалось обновить сообщение подтверждения: {e}")
 
 
 @dp.callback_query(F.from_user.id == ALLOWED_USER_ID, F.data == "cancel_task")
 async def on_cancel_callback(call: CallbackQuery) -> None:
-    if request_soft_cancel():
-        await call.answer("Останавливаю...")
+    stopped = request_soft_cancel()
+    await call.answer("Останавливаю..." if stopped else "Задача уже завершена.", show_alert=False)
+    if not stopped:
+        return
+    try:
         await call.message.edit_text("🛑 Прерываю выполнение текущего шага...")
-    else:
-        await call.answer("Задача уже завершена.", show_alert=False)
+    except Exception as e:
+        print(f"PGN > Не удалось обновить сообщение отмены: {e}")
 
 
 @dp.callback_query(F.from_user.id == ALLOWED_USER_ID, F.data.startswith("macro:"))
@@ -588,7 +628,12 @@ async def on_macro_callback(call: CallbackQuery) -> None:
     # Скриншот
     if action == "screenshot":
         await call.answer("📸 Делаю скриншот...")
-        res = await asyncio.to_thread(take_screenshot, "pgn_screenshot.png", tg_send_photo_bridge)
+        res = await asyncio.to_thread(
+            take_screenshot,
+            "pgn_screenshot.png",
+            tg_send_photo_bridge,
+            True,  # send_to_user=True: дефолт в tools.desktop теперь False
+        )
         if res.startswith("Ошибка"):
             await bot.send_message(ALLOWED_USER_ID, f"⚠️ {res}")
         return
@@ -622,12 +667,18 @@ async def on_macro_callback(call: CallbackQuery) -> None:
 
     # Очистить контекст
     if action == "clear":
+        if agent_lock.locked():
+            await call.answer("⏳ Агент сейчас занят — дождись завершения хода.", show_alert=True)
+            return
         reset_chat_context()
         await call.answer("🧹 Контекст диалога очищен.", show_alert=False)
         return
 
     # Стоп LLM
     if action == "stop_llm":
+        if agent_lock.locked():
+            await call.answer("⏳ Агент сейчас занят — сначала дождись завершения хода.", show_alert=True)
+            return
         await call.answer("🛑 Выгружаю модель...")
         request_soft_cancel()
         await stop_llama_server()
@@ -746,12 +797,18 @@ async def cmd_memory(message: Message) -> None:
 
 @dp.message(F.from_user.id == ALLOWED_USER_ID, Command("clear"))
 async def cmd_clear(message: Message) -> None:
+    if agent_lock.locked():
+        await message.answer("⏳ Агент сейчас занят — дождись завершения хода или нажми /cancel.")
+        return
     reset_chat_context()
     await message.answer("🧹 Контекст диалога очищен.")
 
 
 @dp.message(F.from_user.id == ALLOWED_USER_ID, Command("stop"))
 async def cmd_stop(message: Message) -> None:
+    if agent_lock.locked():
+        await message.answer("⏳ Агент сейчас занят — сначала дождись завершения хода или нажми /cancel.")
+        return
     request_soft_cancel()
     await stop_llama_server()
     await message.answer("🛑 Server остановлен, VRAM освобождена, контекст очищен.")
@@ -813,11 +870,15 @@ async def process_pgn_request(message: Message, content: str | list[dict]) -> No
     """Общая логика обработки запроса к PGN: блокировка, статус, запуск агента, ответ."""
     global user_turns_count, last_activity, idle_task, planned_restart
 
-    if agent_lock.locked():
+    # Атомарный try-acquire (wait_for c минимальным таймаутом): исключает гонку
+    # «два сообщения одновременно прошли проверку locked()» до захвата лока.
+    try:
+        await asyncio.wait_for(agent_lock.acquire(), timeout=0.001)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
         await message.answer("⏳ PGN уже выполняет задачу. Дождись завершения или нажми /cancel.")
         return
 
-    async with agent_lock:
+    try:
         last_activity = time.time()
         if idle_task is None or idle_task.done():
             idle_task = asyncio.create_task(idle_watchdog())
@@ -875,6 +936,11 @@ async def process_pgn_request(message: Message, content: str | list[dict]) -> No
             reply,
             header_html=f"💬 <i>Запрос {user_turns_count}/{MAX_USER_TURNS}</i>\n\n",
         )
+    finally:
+        try:
+            agent_lock.release()
+        except RuntimeError:
+            pass
 
 
 # =========================
@@ -1010,20 +1076,27 @@ async def _post_restart_one_turn() -> None:
     """После восстановления: делает ОДИН ход PGN без искусственных сообщений и сообщает о перезапуске."""
     try:
         await asyncio.sleep(1)
-        # Один агентный ход на восстановленном контексте (без подмешивания мусора в messages)
-        await asyncio.to_thread(pgn.run_agent_turn, messages)
-        await bot.send_message(
-            ALLOWED_USER_ID,
-            "🔄 Бот перезапущен. Контекст восстановлен из restart_state.json. "
-            "Тебе нужно завершить ответ пользователю по прерванной задаче.",
-        )
-        # Итоговый ответ агента — тоже в Telegram, а не только в stdout/journalctl
-        reply = pgn.LAST_REPLY or "(пустой ответ)"
-        await send_long_text(
-            ALLOWED_USER_ID,
-            reply,
-            header_html="🔄 <i>Ответ после перезапуска</i>\n\n",
-        )
+        async with agent_lock:
+            # Предварительно поднимаем llama-server, иначе ход упадёт на мёртвом endpoint
+            await ensure_llama_server_running()
+
+            # Один агентный ход на восстановленном контексте (без подмешивания мусора в messages)
+            await asyncio.to_thread(pgn.run_agent_turn, messages)
+            await bot.send_message(
+                ALLOWED_USER_ID,
+                "🔄 Бот перезапущен. Контекст восстановлен из restart_state.json. "
+                "Тебе нужно завершить ответ пользователю по прерванной задаче.",
+            )
+            # Итоговый ответ агента — тоже в Telegram, а не только в stdout/journalctl
+            reply = pgn.LAST_REPLY
+            if reply:
+                await send_long_text(
+                    ALLOWED_USER_ID,
+                    reply,
+                    header_html="🔄 <i>Ответ после перезапуска</i>\n\n",
+                )
+            else:
+                print("PGN > Пост-перезапусковый ход вернул пустой LAST_REPLY — ответ не отправлен.")
     except Exception as e:
         print(f"PGN > Ошибка пост-перезапускового хода: {e}")
 

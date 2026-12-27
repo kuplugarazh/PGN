@@ -46,8 +46,14 @@ def note_add(content: str, tags: str = "") -> str:
         t.strip().lower() for t in str(tags or "").split(",") if t.strip()
     )[:200]
     now = datetime.now()
-    filename = f"tg_{now.strftime('%Y-%m-%d_%H%M%S')}.md"
-    filepath = INBOX_DIR / filename
+    base_name = now.strftime('%Y-%m-%d_%H%M%S')
+    filepath = INBOX_DIR / f"tg_{base_name}.md"
+    # Защита от перезаписи при двух заметках за одну секунду
+    suffix = 1
+    while filepath.exists():
+        filepath = INBOX_DIR / f"tg_{base_name}_{suffix}.md"
+        suffix += 1
+    filename = filepath.name
 
     header = f"# Заметка от {now.strftime('%Y-%m-%d %H:%M')}\n"
     if clean_tags:
@@ -97,9 +103,14 @@ def mark_notes_digested(note_ids: list[str]) -> None:
         return
     _ensure_dirs()
     for name in note_ids:
+        if Path(name).name != str(name):  # защита от path traversal / вложенных путей
+            continue
         src = INBOX_DIR / str(name)
         if src.is_file():
-            shutil.move(str(src), str(ARCHIVE_DIR / src.name))
+            try:
+                shutil.move(str(src), str(ARCHIVE_DIR / src.name))
+            except FileNotFoundError:
+                continue
 
 
 NOTES_TOOLS = [

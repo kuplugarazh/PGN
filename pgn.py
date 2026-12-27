@@ -446,8 +446,9 @@ def compact_messages(messages: list[dict]) -> list[dict]:
             ],
         )
         summary_text = summary_resp.choices[0].message.content or "История сжата."
-    except Exception:
-        summary_text = "Предыдущие промежуточные шаги очищены из-за лимита контекста."
+    except Exception as e:
+        print(f"[COMPACT] Сжатие истории не удалось ({type(e).__name__}: {e}) — возвращаю историю без изменений.")
+        return messages
 
     compacted = [
         system_msg,
@@ -589,6 +590,42 @@ def _format_step_log(step_num: int, tool_name: str, args: dict) -> str:
     return f"{step_num}. 🛠 `{tool_name}` {short_args}"
 
 
+def _fill_cancelled_tool_calls(
+    messages: list[dict],
+    tool_calls: list[dict],
+    content: str = "Отменено: остановка агента.",
+) -> None:
+    """Дозаполняет tool-сообщениями все оставшиеся вызовы, чтобы история messages не осталась битой."""
+    for tc in tool_calls:
+        messages.append({
+            "role": "tool",
+            "tool_call_id": tc.id,
+            "content": content,
+        })
+
+
+def _create_completion(request_messages: list[dict], active_tools: list[dict], max_attempts: int = 3):
+    """Вызов chat.completions.create с ретраями, коротким бэкоффом и явным timeout."""
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return client.chat.completions.create(
+                model=MODEL,
+                messages=request_messages,
+                tools=active_tools,
+                timeout=120,
+            )
+        except Exception as e:
+            last_exc = e
+            if attempt < max_attempts:
+                backoff = 1.5 * attempt
+                print(f"[API] Попытка {attempt}/{max_attempts} не удалась ({type(e).__name__}: {e}). Повтор через {backoff:.1f}с...")
+                time.sleep(backoff)
+    assert last_exc is not None
+    print(f"[API] Все {max_attempts} попыток исчерпаны: {type(last_exc).__name__}: {last_exc}")
+    raise last_exc
+
+
 def run_agent_turn(
     messages: list[dict],
     restart_count: int = 0,
@@ -632,11 +669,12 @@ def run_agent_turn(
                     "content": request_messages[0]["content"] + "\n\n" + "\n\n".join(extra_blocks),
                 }
 
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=request_messages,
-            tools=active_tools,
-        )
+        try:
+            response = _create_completion(request_messages, active_tools)
+        except Exception:
+            LAST_REPLY = "🛑 Ошибка API: все попытки запроса к модели исчерпаны."
+            print(f"PGN > {LAST_REPLY}")
+            return None
 
         if CANCEL_EVENT.is_set():
             LAST_REPLY = "🛑 Выполнение прервано пользователем."
@@ -701,7 +739,7 @@ def run_agent_turn(
         cancelled_by_user = False
         pending_vision_paths: list[str] = []
 
-        for tc in message.tool_calls:
+        for tc_idx, tc in enumerate(message.tool_calls):
             if cancelled_by_user or CANCEL_EVENT.is_set():
                 messages.append({
                     "role": "tool",
@@ -768,6 +806,11 @@ def run_agent_turn(
                         f"трижды подряд завершился с ошибкой.\nПоследняя ошибка:\n{result[:800]}"
                     )
                     print(f"PGN > {LAST_REPLY}")
+                    # Дозаполняем оставшиеся вызовы tool-ответами, чтобы не оставить битую историю
+                    _fill_cancelled_tool_calls(
+                        messages,
+                        message.tool_calls[tc_idx + 1:],
+                    )
                     return None
 
             messages.append({

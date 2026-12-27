@@ -130,15 +130,42 @@ CRITICAL_CONFIG_FILES = (
     HOME_DIR / ".config/hypr/hyprland.lua",
     PGN_ROOT / "pgn.py",
     PGN_ROOT / "pgn_config.py",
-    PGN_ROOT / "pgn_memory.py",
     PGN_ROOT / "bot.py",
 )
 
 
+def _cleanup_old_files(directory: Path, max_age_days: int = 14, _last_run: list[float] | None = None) -> None:
+    """Удаляет файлы старше max_age_days из directory (best-effort, не чаще раза в сутки)."""
+    try:
+        import time as _time
+        if _last_run is None:
+            _last_run = []
+            _cleanup_old_files._last_run = _last_run
+        now = _time.monotonic()
+        if _last_run and now - _last_run[0] < 86400:
+            return
+        _last_run.append(now)
+        if not directory.is_dir():
+            return
+        cutoff = datetime.now().timestamp() - max_age_days * 86400
+        for f in directory.iterdir():
+            try:
+                if f.is_file() and f.stat().st_mtime < cutoff:
+                    f.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
 def ensure_pgn_environment() -> None:
-    """Создаёт служебные директории PGN, перехватчик rm и инициализирует БД памяти."""
+    """Создаёт служебные директории PGN, перехватчик rm, чистит старые файлы и инициализирует БД памяти."""
     for d in (WORKSPACE, BACKUP_DIR, TRASH_DIR, SANDBOX_BIN_DIR):
         d.mkdir(parents=True, exist_ok=True)
+
+    # Раз в сессии подчищаем старые бэкапы и карантин (не чаще раза в сутки)
+    _cleanup_old_files(BACKUP_DIR)
+    _cleanup_old_files(TRASH_DIR)
 
     rm_wrapper = SANDBOX_BIN_DIR / "rm"
     if not rm_wrapper.exists() or rm_wrapper.read_text(encoding="utf-8") != SAFE_RM_SCRIPT:

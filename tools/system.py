@@ -4,6 +4,7 @@ import os
 import py_compile
 import re
 import shutil
+import signal
 import subprocess
 import urllib.error
 import urllib.request
@@ -23,7 +24,11 @@ from pgn_config import (
     is_protected_secret,
     resolve_user_path,
 )
-from pgn_memory import MEMORY_DB_PATH
+# Единая точка определения пути к БД памяти: pgn_memory.py удалён как мёртвый код,
+# константа живёт здесь, чтобы не плодить дубли и не ломать bwrap ro-bind ниже.
+MEMORY_DB_PATH = Path(
+    os.environ.get("PGN_MEMORY_DB", str(HOME_DIR / ".local/share/pgn/memory.db"))
+).expanduser()
 
 # =========================
 # 1. Изолированный Execution Engine (bwrap + bash)
@@ -116,35 +121,59 @@ def execute_bash(command: str, cwd: str | None = None, timeout: int = 30) -> str
     env_path.insert(0, str(SANDBOX_BIN_DIR))
     env["PATH"] = os.pathsep.join(dict.fromkeys(env_path))
 
+    process = None
     try:
-        process = subprocess.run(
+        process = subprocess.Popen(
             cmd_to_run,
             cwd=str(work_dir),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
             stdin=subprocess.DEVNULL,
             env=env,
+            start_new_session=True,  # отдельная process group: при таймауте убьём всю группу
         )
+
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Убиваем всю группу процессов, а не только bash: команды любят порождать
+            # детей (sleep, фоны, пайпы), которые пережили бы proc.kill().
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+            try:
+                stdout, stderr = process.communicate(timeout=5)
+            except Exception:
+                stdout, stderr = "", ""
+            output = [
+                f"Код завершения: 124 (cwd: {work_dir})",
+                f"Ошибка: команда превысила лимит времени ({timeout} сек) — группе процессов отправлен SIGKILL.",
+            ]
+            if stderr:
+                output.append(f"STDERR (частично):\n{str(stderr)[:2000]}")
+            return "\n".join(output)
 
         output = [f"Код завершения: {process.returncode} (cwd: {work_dir})"]
 
-        if process.stdout:
-            stdout = process.stdout[:15_000]
-            if len(process.stdout) > 15_000:
-                stdout += "\n[STDOUT обрезан: превышен лимит 15000 символов]"
-            output.append(f"STDOUT:\n{stdout}")
+        if stdout:
+            out = stdout[:15_000]
+            if len(stdout) > 15_000:
+                out += "\n[STDOUT обрезан: превышен лимит 15000 символов]"
+            output.append(f"STDOUT:\n{out}")
 
-        if process.stderr:
-            stderr = process.stderr[:15_000]
-            if len(process.stderr) > 15_000:
-                stderr += "\n[STDERR обрезан: превышен лимит 15000 символов]"
-            output.append(f"STDERR:\n{stderr}")
+        if stderr:
+            err = stderr[:15_000]
+            if len(stderr) > 15_000:
+                err += "\n[STDERR обрезан: превышен лимит 15000 символов]"
+            output.append(f"STDERR:\n{err}")
 
         return "\n".join(output)
 
-    except subprocess.TimeoutExpired:
-        return f"Ошибка: команда превысила лимит времени ({timeout} сек). Возможно, процесс ожидал интерактивного ввода."
     except Exception as e:
         return f"Ошибка выполнения команды: {e}"
 
@@ -453,7 +482,7 @@ SYSTEM_TOOLS = [
                 "properties": {
                     "query": {"type": "string", "description": "Поисковый запрос."},
                     "topic": {"type": "string", "enum": ["general", "news", "finance"]},
-                    "time_range": {"type": ["string", "null"], "enum": ["day", "week", "month", "year", None]},
+                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
                     "max_results": {"type": "integer", "minimum": 1, "maximum": 10},
                 },
                 "required": ["query"],

@@ -129,8 +129,11 @@ def computer_use(args: dict[str, Any]) -> str:
         )
 
     if action in ("move", "click", "double_click", "right_click"):
-        x = int(args.get("x", 500))
-        y = int(args.get("y", 500))
+        try:
+            x = int(args.get("x", 500))
+            y = int(args.get("y", 500))
+        except (TypeError, ValueError):
+            return f"Ошибка: некорректные координаты x={args.get('x')!r}, y={args.get('y')!r} — нужны числа."
         ok, err = _move_norm(x, y)
         if not ok:
             return f"Ошибка перемещения мыши: {err}"
@@ -146,9 +149,15 @@ def computer_use(args: dict[str, Any]) -> str:
         return f"Выполнено {action} в ({x}, {y})." if ok else f"Ошибка клика: {err}"
 
     if action == "scroll":
-        amount = int(args.get("amount", -3))  # отрицательное = вниз, положительное = вверх
+        try:
+            amount = int(args.get("amount", -3))  # отрицательное = вниз, положительное = вверх
+        except (TypeError, ValueError):
+            return f"Ошибка: некорректный amount={args.get('amount')!r} — нужно целое число."
         if "x" in args and "y" in args:
-            _move_norm(int(args["x"]), int(args["y"]))
+            try:
+                _move_norm(int(args["x"]), int(args["y"]))
+            except (TypeError, ValueError):
+                return f"Ошибка: некорректные координаты x={args.get('x')!r}, y={args.get('y')!r} — нужны числа."
         ok, err = _run_ydotool("mousemove", "--wheel", "--", "0", str(amount))
         return f"Скролл на {amount} выполнен." if ok else f"Ошибка скролла: {err}"
 
@@ -174,7 +183,10 @@ def computer_use(args: dict[str, Any]) -> str:
         return f"Нажата комбинация {keys}." if ok else f"Ошибка hotkey: {err}"
 
     if action == "wait":
-        sec = max(0.5, min(10.0, float(args.get("seconds", 2.0))))
+        try:
+            sec = max(0.5, min(10.0, float(args.get("seconds", 2.0))))
+        except (TypeError, ValueError):
+            return f"Ошибка: некорректное значение seconds={args.get('seconds')!r} — нужно число."
         time.sleep(sec)
         return f"Ожидание {sec} сек. завершено."
 

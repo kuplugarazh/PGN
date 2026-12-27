@@ -308,7 +308,7 @@ def desktop_control(
 def take_screenshot(
     filename: str = "pgn_screenshot.png",
     send_photo_callback: Callable[[str, str], bool] | None = None,
-    send_to_user: bool = True,
+    send_to_user: bool = False,
 ) -> str:
     """Делает скриншот экрана через grim и отправляет его в Telegram."""
     global LAST_SCREENSHOT_PATH
@@ -341,31 +341,10 @@ def take_screenshot(
                 return f"Скриншот сохранён в {target_path} и отправлен в Telegram."
         except Exception as e:
             return f"Скриншот сохранён в {target_path}, но отправка не удалась: {e}"
+        # Callback не сработал (вернул False) — не утверждаем, что фото ушло
+        return f"Скриншот сохранён в {target_path}; отправка в Telegram не состоялась."
 
     return f"Скриншот сохранён в {target_path}."
-
-    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
-    if bot_token and chat_id:
-        try:
-            curl_proc = subprocess.run(
-                [
-                    "curl", "-sS", "-X", "POST",
-                    f"https://api.telegram.org/bot{bot_token}/sendPhoto",
-                    "-F", f"chat_id={chat_id}",
-                    "-F", f"photo=@{target_path}",
-                    "-F", "caption=📸 Скриншот рабочего стола",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if curl_proc.returncode == 0 and '"ok":true' in curl_proc.stdout:
-                return f"Скриншот сохранён ({target_path}) и отправлен в Telegram."
-        except Exception:
-            pass
-
-    return f"Скриншот сохранён: {target_path}"
 
 
 def yandex_music_control(action: str = "play_pause", workspace: int | None = None) -> str:
@@ -411,6 +390,7 @@ def yandex_music_control(action: str = "play_pause", workspace: int | None = Non
     }
     key, code_str, vk = key_map.get(action, ("k", "KeyK", 75))
 
+    ws = None
     try:
         ws = websocket.create_connection(ws_url, suppress_origin=True, timeout=3)
         for ev_type in ("keyDown", "keyUp"):
@@ -426,11 +406,16 @@ def yandex_music_control(action: str = "play_pause", workspace: int | None = Non
                 },
             }))
             ws.recv()
-        ws.close()
         status = "запущена и " if launched_now else ""
         return f"Яндекс Музыка {status}выполнила действие: {action}."
     except Exception as e:
         return f"Ошибка WebSocket Яндекс Музыки: {e}"
+    finally:
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
 
 
 # =========================
@@ -488,10 +473,6 @@ DESKTOP_TOOLS = [
                         "type": "boolean",
                         "description": "Отправить скриншот пользователю в Telegram (по умолчанию false). Ставь true, если нужно просто посмотреть экран самому.",
                     },
-                    "analyze": {
-                        "type": "boolean",
-                        "description": "Передать скриншот тебе для анализа содержимого экрана (по умолчанию true).",
-                    },
                 },
             },
         },
@@ -521,6 +502,6 @@ DESKTOP_TOOLS = [
 
 DESKTOP_DISPATCH: dict[str, Callable[[dict], str]] = {
     "desktop_control": lambda a: desktop_control(a["action"], a.get("target"), a.get("workspace")),
-    "take_screenshot": lambda a: take_screenshot(a.get("filename", "pgn_screenshot.png")),
+    "take_screenshot": lambda a: take_screenshot(a.get("filename", "pgn_screenshot.png"), send_to_user=bool(a.get("send_to_user", False))),
     "yandex_music_control": lambda a: yandex_music_control(a.get("action", "play_pause"), a.get("workspace")),
 }
