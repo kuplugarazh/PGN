@@ -31,6 +31,7 @@ from aiogram.types import (
 
 from file_parser import extract_file_content
 import pgn as pgn
+import skills_manager
 from tools.desktop import take_screenshot, yandex_music_control
 from tools.notes import get_undigested_notes, mark_notes_digested, note_add, note_list
 
@@ -168,6 +169,24 @@ def build_macro_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="⏻ Выключить ПК", callback_data="macro:poweroff"),
         ],
     ])
+
+
+def build_skills_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура переключения скиллов-режимов (/skills)."""
+    active = {s["name"].lower() for s in skills_manager.get_active_skills()}
+    skills = skills_manager.list_skills()
+    rows = []
+    for s in skills:
+        mark = "🟢" if s["name"].lower() in active else "⚪"
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{mark} {s['name']}",
+                callback_data=f"skill:{s['name']}",
+            )
+        ])
+    if not rows:
+        rows = [[InlineKeyboardButton(text="Скиллов нет — добавь в ~/pgn/skills/", callback_data="skill:none")]]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _run_cmd_quick(*args: str, timeout: float = 5.0) -> tuple[int, str]:
@@ -642,6 +661,22 @@ async def on_cancel_callback(call: CallbackQuery) -> None:
         print(f"PGN > Не удалось обновить сообщение отмены: {e}")
 
 
+@dp.callback_query(F.from_user.id == ALLOWED_USER_ID, F.data.startswith("skill:"))
+async def on_skill_callback(call: CallbackQuery) -> None:
+    """Переключение скилла-режима тумблером из /skills."""
+    skill_name = call.data.split(":", 1)[1]
+    now_active = skills_manager.toggle_active(skill_name)
+    mark = "🟢" if now_active else "⚪"
+    state = "включён как постоянный режим" if now_active else "выключен"
+    await call.answer(f"{mark} {skill_name} {state}", show_alert=False)
+
+    # Обновляем клавиатуру, чтобы индикатор переключился
+    try:
+        await call.message.edit_reply_markup(reply_markup=build_skills_keyboard())
+    except Exception:
+        pass
+
+
 @dp.callback_query(F.from_user.id == ALLOWED_USER_ID, F.data.startswith("macro:"))
 async def on_macro_callback(call: CallbackQuery) -> None:
     """Обработчик пульта быстрых макросов (без пробуждения LLM)."""
@@ -808,6 +843,65 @@ async def cmd_panel(message: Message) -> None:
         parse_mode="HTML",
         reply_markup=build_macro_keyboard(),
     )
+
+
+@dp.message(F.from_user.id == ALLOWED_USER_ID, Command("skills"))
+async def cmd_skills(message: Message) -> None:
+    """Список скиллов с инлайн-тумблерами режима (активируется на стороне Python)."""
+    skills = skills_manager.list_skills()
+    if not skills:
+        await message.answer(
+            "🧩 Скиллов пока нет. Создай <code>~/pgn/skills/&lt;имя&gt;/SKILL.md</code> "
+            "или плоский <code>~/pgn/skills/&lt;имя&gt;.md</code> и вызови /skills снова.",
+            parse_mode="HTML",
+        )
+        return
+
+    active = {s["name"].lower() for s in skills_manager.get_active_skills()}
+    lines = ["🧩 <b>Скиллы</b> (тумблер ниже включает постоянный режим):", ""]
+    for s in skills:
+        mark = "🟢" if s["name"].lower() in active else "⚪"
+        trig = f" | триггеры: <code>{html.escape(', '.join(s['triggers']))}</code>" if s["triggers"] else ""
+        lines.append(f"{mark} <b>{html.escape(s['name'])}</b> — {html.escape(s['description'] or 'без описания')}{trig}")
+    lines.append("")
+    lines.append("Разовое применение: <code>/skill &lt;имя&gt; &lt;запрос&gt;</code>")
+
+    await message.answer(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=build_skills_keyboard(),
+    )
+
+
+@dp.message(F.from_user.id == ALLOWED_USER_ID, Command("skill"))
+async def cmd_skill(message: Message) -> None:
+    """Разовое применение скилла: /skill <имя> <запрос>."""
+    text = (message.text or "").partition(" ")[2].strip()
+    skill_name, _, query = text.partition(" ")
+    query = query.strip()
+
+    if not skill_name or not query:
+        skills = skills_manager.list_skills()
+        names = ", ".join(s["name"] for s in skills) or "(скиллов нет)"
+        await message.answer(
+            f"Использование: <code>/skill &lt;имя&gt; &lt;запрос&gt;</code>\nДоступные скиллы: {names}",
+            parse_mode="HTML",
+        )
+        return
+
+    skill = skills_manager.get_skill(skill_name)
+    if skill is None:
+        skills = skills_manager.list_skills()
+        names = ", ".join(s["name"] for s in skills) or "(скиллов нет)"
+        await message.answer(
+            f"⚠️ Скилл <code>{html.escape(skill_name)}</code> не найден.\nДоступные: {names}",
+            parse_mode="HTML",
+        )
+        return
+
+    print(f"PGN > 🧩 Скилл применён разово: {skill['name']} (/skill)")
+    wrapped = skills_manager.wrap_request([skill["name"]], query)
+    await process_pgn_request(message, wrapped)
 
 
 @dp.message(F.from_user.id == ALLOWED_USER_ID, Command("status"))
@@ -1042,6 +1136,39 @@ def _transcribe_audio(audio_path: str) -> tuple[str | None, str | None]:
     return text, None
 
 
+async def _augment_with_skills(content: str | list[dict]) -> str | list[dict]:
+    """
+    Перед вызовом process_pgn_request: подмешивает активные скиллы-режимы
+    и скиллы, сработавшие по триггерам (без дублей). Только для текстового контента.
+    """
+    if isinstance(content, list) or not content.strip():
+        return content
+
+    active = skills_manager.get_active_skills()
+    triggered = skills_manager.match_trigger_skills(content)
+
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for s in active + triggered:
+        key = s["name"].lower()
+        if key not in seen:
+            seen.add(key)
+            merged.append(s)
+
+    if not merged:
+        return content
+
+    triggered_names = {s["name"] for s in triggered}
+    for s in triggered:
+        print(f"PGN > 🧩 Скилл сработал по триггеру: {s['name']}")
+
+    wrapped = f"{skills_manager.build_skill_block(merged)}\n\n{content}"
+    status_note = " + ".join(s["name"] for s in merged)
+    src = "триггеры" if triggered_names & {s["name"] for s in merged} else "режимы"
+    print(f"PGN > 🧩 К запросу добавлены скиллы ({src}): {status_note}")
+    return wrapped
+
+
 async def _handle_voice(message: Message) -> None:
     status = await message.answer("🎤 Распознаю голосовое (Whisper)…")
     buf = io.BytesIO()
@@ -1062,7 +1189,7 @@ async def _handle_voice(message: Message) -> None:
         return
 
     await status.edit_text(f"🗣️ Распознано: <i>{html.escape(text[:600])}</i>\n\n⚙️ Отправляю в PGN…", parse_mode="HTML")
-    await process_pgn_request(message, text)
+    await process_pgn_request(message, await _augment_with_skills(text))
     await status.delete()
 
 
@@ -1209,6 +1336,7 @@ async def handle_user_message(message: Message) -> None:
         return
     if content is None:
         return
+    content = await _augment_with_skills(content)
     await process_pgn_request(message, content)
 
 
@@ -1246,6 +1374,8 @@ async def main() -> None:
         BotCommand(command="stop", description="Выгрузить LLM из VRAM"),
         BotCommand(command="restart", description="Перезапустить pgn-bot.service"),
         BotCommand(command="cancel", description="Прервать текущую задачу"),
+        BotCommand(command="skills", description="Список скиллов и тумблеры режимов"),
+        BotCommand(command="skill", description="Разовое применение скилла: /skill <имя> <запрос>"),
     ])
 
     digest_task = asyncio.create_task(morning_digest_scheduler())
