@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 import uuid
@@ -28,6 +29,7 @@ from aiogram.types import (
     Message,
 )
 
+from file_parser import extract_file_content
 import pgn as pgn
 from tools.desktop import take_screenshot, yandex_music_control
 from tools.notes import get_undigested_notes, mark_notes_digested, note_add, note_list
@@ -45,6 +47,9 @@ MAX_USER_TURNS = 10          # Количество запросов польз�
 IDLE_TIMEOUT_SEC = 3600       # Выгружать Server из VRAM через 10 минут тишины
 SERVER_STARTUP_TIMEOUT = 150  # Макс. время ожидания холодного старта модели (сек)
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # Лимит входящего изображения: 10 MiB
+MAX_DOCUMENT_BYTES = 20 * 1024 * 1024  # Лимит входящего документа: 20 MiB (лимит Bot API)
+LOCAL_LLM_TEXT_LIMIT = 12000  # Порог: текст длиннее -> агент читает файл фрагментами
+UPLOADS_DIR = Path.home() / ".local/share/pgn/uploads"
 SUPPORTED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
 DIGEST_TIME = os.environ.get("PGN_DIGEST_TIME", "09:00").strip()  # Время утренней сводки (HH:MM)
 WIN_BOOT_NUM = os.environ.get("PGN_WIN_BOOT_NUM", "0000").strip()  # Номер UEFI-записи Windows (из efibootmgr)
@@ -156,6 +161,7 @@ def build_macro_keyboard() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(text="🧹 Очистить чат", callback_data="macro:clear"),
             InlineKeyboardButton(text="🛑 Стоп LLM", callback_data="macro:stop_llm"),
+            InlineKeyboardButton(text="🔄 Рестарт бота", callback_data="macro:restart_bot"),
         ],
         [
             InlineKeyboardButton(text="🪟 В Windows", callback_data="macro:boot_windows"),
@@ -277,6 +283,42 @@ async def collect_pc_status() -> str:
     lines.append(f"💬 <b>Контекст:</b> {user_turns_count}/{MAX_USER_TURNS} | <b>Сводка:</b> {DIGEST_TIME}")
 
     return "\n".join(lines)
+
+
+async def _trigger_bot_restart(notify_target_id: int | None = None) -> None:
+    """
+    Перезапуск pgn-bot.service. Не блокируется на agent_lock:
+    должен работать, даже если агент завис.
+    Сначала отправляет подтверждение, затем отвязанным процессом
+    дергает systemctl --user restart (start_new_session, чтобы systemd
+    корректно перезапустил юнит, а не похоронил процесс вместе с ботом).
+    """
+    try:
+        await bot.send_message(
+            notify_target_id or ALLOWED_USER_ID,
+            "🔄 Перезапускаю pgn-bot.service...",
+        )
+    except Exception as e:
+        print(f"PGN > Не удалось отправить уведомление о рестарте: {e}")
+
+    await asyncio.sleep(0.3)  # даём Telegram доставить сообщение
+
+    try:
+        subprocess.Popen(
+            ["systemctl", "--user", "restart", "pgn-bot.service"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        try:
+            await bot.send_message(
+                notify_target_id or ALLOWED_USER_ID,
+                f"❌ Не удалось запустить рестарт: <code>{html.escape(str(e))}</code>",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
 
 
 async def trigger_systemctl_power(action: str) -> tuple[bool, str]:
@@ -685,6 +727,12 @@ async def on_macro_callback(call: CallbackQuery) -> None:
         await bot.send_message(ALLOWED_USER_ID, "🛑 Server остановлен, VRAM освобождена.")
         return
 
+    # Рестарт бота (без подтверждения — это безопасно, agent_lock не блокируем)
+    if action == "restart_bot":
+        await call.answer("Перезапускаю бота...")
+        await _trigger_bot_restart(call.message.chat.id if call.message else None)
+        return
+
     # Перезагрузка в Windows (запрос подтверждения)
     if action == "boot_windows":
         kb = InlineKeyboardMarkup(inline_keyboard=[[
@@ -820,6 +868,12 @@ async def cmd_cancel(message: Message) -> None:
         await message.answer("🛑 Прерываю текущую задачу...")
     else:
         await message.answer("Сейчас нет активной задачи.")
+
+
+@dp.message(F.from_user.id == ALLOWED_USER_ID, Command("restart"))
+async def cmd_restart(message: Message) -> None:
+    """Перезапуск pgn-bot.service. Работает даже при зависшем агенте (без agent_lock)."""
+    await _trigger_bot_restart(message.chat.id)
 
 
 # =========================
@@ -1017,6 +1071,136 @@ async def handle_voice(message: Message) -> None:
     await _handle_voice(message)
 
 
+# =========================
+# Документы (PDF, DOCX, XLSX, текст/код) -> PGN
+# =========================
+# ВАЖНО: document-хендлер должен быть зарегистрирован ВЫШЕ общего handle_user_message,
+# иначе общий хендлер перехватит документ и проигнорирует его.
+
+def _encode_png_image_part(image_path: Path) -> dict | None:
+    """Кодирует PNG в OpenAI image_url part (та же механика Vision, что и для F.photo)."""
+    try:
+        raw = image_path.read_bytes()
+    except Exception:
+        return None
+    b64 = base64.b64encode(raw).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+
+
+async def _handle_document(message: Message) -> None:
+    doc = message.document
+    if doc is None:
+        return
+
+    original_name = Path(doc.file_name or "file").name  # очистка пути: Path(name).name
+    ext = Path(original_name).suffix.lower()
+
+    # Изображения, присланные как файл, оставляем на прежней vision-ветке общего хендлера.
+    if ext in IMAGE_EXTENSIONS or (doc.mime_type or "").lower() in SUPPORTED_IMAGE_MIMES:
+        content, err = await _extract_user_content(message)
+        if err:
+            await message.answer(f"⚠️ {err}")
+            return
+        if content is not None:
+            await process_pgn_request(message, content)
+        return
+
+    if doc.file_size and doc.file_size > MAX_DOCUMENT_BYTES:
+        await message.answer("⚠️ Файл слишком большой (лимит 20 МБ).")
+        return
+
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = f"{int(time.time())}_{uuid.uuid4().hex[:8]}_{original_name}"
+    dest = UPLOADS_DIR / safe_name
+
+    status = await message.answer("📄 Скачиваю файл…")
+    try:
+        tg_file = await bot.get_file(doc.file_id)
+        await bot.download_file(tg_file.file_path, destination=dest)
+        if dest.stat().st_size > MAX_DOCUMENT_BYTES:
+            dest.unlink()  # unlink переносит в карантин ~/.local/share/pgn/trash/
+            await status.edit_text("⚠️ Файл слишком большой (лимит 20 МБ).")
+            return
+    except Exception as e:
+        await status.edit_text(f"⚠️ Ошибка скачивания файла: {e}")
+        return
+
+    user_request = (message.caption or "").strip() or "Проанализируй этот файл"
+
+    result = await asyncio.to_thread(extract_file_content, dest)
+    if result.get("error"):
+        await status.edit_text(f"⚠️ {result['error']}")
+        return
+
+    text = result.get("text") or ""
+    preview_images = result.get("preview_images") or []
+
+    # --- Скан-PDF: передаём превью через ту же vision-механику, что и для фото ---
+    if result.get("is_scanned_pdf") and preview_images:
+        parts: list[dict] = [
+            {
+                "type": "text",
+                "text": (
+                    f"{user_request}\n\n"
+                    f"Пользователь прислал сканированный PDF: {dest.name} "
+                    f"(текстовый слой отсутствует, это картинки страниц). "
+                    f"Ниже — первые страницы документа как изображения."
+                ),
+            }
+        ]
+        for img_path in preview_images:
+            part = _encode_png_image_part(img_path)
+            if part:
+                parts.append(part)
+        await status.delete()
+        await process_pgn_request(message, parts)
+        return
+
+    # --- Короткий текст: целиком в контекст ---
+    if len(text) <= LOCAL_LLM_TEXT_LIMIT:
+        if text.strip():
+            prompt = (
+                f"{user_request}\n\n"
+                f"Пользователь прислал файл: {dest.name} (сохранён: {dest})\n"
+                f"Содержимое файла:\n---\n{text}\n---"
+            )
+        else:
+            prompt = (
+                f"{user_request}\n\n"
+                f"Пользователь прислал файл: {dest.name} (сохранён: {dest}). "
+                f"Из файла не удалось извлечь текст — он пуст. "
+                f"Можешь посмотреть на него через read_file или bash."
+            )
+        await status.delete()
+        await process_pgn_request(message, prompt)
+        return
+
+    # --- Длинный текст: файл + превью, агент читает фрагменты сам ---
+    txt_path = dest.with_name(f"{dest.name}.txt")
+    txt_path.write_text(text, encoding="utf-8")
+    lines_count = text.count("\n") + 1
+    prompt = (
+        f"{user_request}\n\n"
+        f"Пользователь прислал файл: {dest.name}\n"
+        f"Исходный файл: {dest}\n"
+        f"Извлечённый текст: {len(text)} символов, {lines_count} строк "
+        f"(слишком большой для контекста, сохранён в {txt_path}).\n\n"
+        f"Первые 1500 символов:\n---\n{text[:1500]}\n---\n\n"
+        f"Чтобы изучить содержимое, читай нужные фрагменты через read_file или bash "
+        f"(head/sed/grep) в файле {txt_path}."
+    )
+    await status.delete()
+    await process_pgn_request(message, prompt)
+
+
+@dp.message(F.from_user.id == ALLOWED_USER_ID, F.document)
+async def handle_document(message: Message) -> None:
+    await _handle_document(message)
+
+
 @dp.message(F.from_user.id == ALLOWED_USER_ID)
 async def handle_user_message(message: Message) -> None:
     content, err = await _extract_user_content(message)
@@ -1060,6 +1244,7 @@ async def main() -> None:
         BotCommand(command="memory", description="Показать долговременную память"),
         BotCommand(command="clear", description="Очистить контекст диалога"),
         BotCommand(command="stop", description="Выгрузить LLM из VRAM"),
+        BotCommand(command="restart", description="Перезапустить pgn-bot.service"),
         BotCommand(command="cancel", description="Прервать текущую задачу"),
     ])
 
